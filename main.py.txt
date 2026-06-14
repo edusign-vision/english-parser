@@ -1,0 +1,262 @@
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import List, Optional, Dict, Set, Tuple
+import spacy, re
+
+nlp = spacy.load("en_core_web_sm")
+
+FLAG_MAIN_VERB   = "main_verb"
+FLAG_SUB_VERB    = "sub_verb"
+FLAG_3SG_PRESENT = "third_sg_pres"
+FLAG_PLURAL_NOUN = "plural_noun"
+FLAG_PREP_PHRASE = "prep_phrase"
+FLAG_TO_INF      = "to_infinitive"
+FLAG_PARTICIPLE  = "participle"
+FLAG_IDIOM       = "idiom"
+
+STYLE_TABLE = {
+    FLAG_MAIN_VERB:  {"color": "#c0392b", "fontWeight": "bold"},
+    FLAG_SUB_VERB:   {"color": "#e67e22", "fontWeight": "bold"},
+    FLAG_TO_INF:     {"color": "#27ae60"},
+    FLAG_PARTICIPLE: {"color": "#2980b9"},
+}
+SUFFIX_BG = "#fadbd8"
+IDIOM_BG  = "#d4f1f9"
+MODAL_LEMMAS = {"would", "could", "should", "might", "may", "shall", "will", "can", "must"}
+
+IDIOMS = [
+    "a long time ago","as soon as","in order to","as well as",
+    "by the way","on the other hand","for example","of course",
+    "according to","in spite of","instead of","due to",
+    "look for","look after","look up","give up","put on","take off",
+    "get up","turn on","turn off","find out","figure out","run into",
+    "come up with","make sure","break down","set up"
+]
+
+def find_suffix_range(word: str) -> Optional[Tuple[int, int]]:
+    w = word.lower()
+    if w.endswith("ies") and len(w) > 3:
+        return (len(word)-3, len(word))
+    if w.endswith("es") and len(w) > 2:
+        if (len(w) >= 3 and w[-3] in ("s","x","z","o")) or (len(w) >= 4 and w[-4:-2] in ("sh","ch")):
+            return (len(word)-2, len(word))
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 1:
+        return (len(word)-1, len(word))
+    return None
+
+class AnalyzeRequest(BaseModel):
+    text: str
+    insert_breaks: bool = True
+
+class SuffixHighlight(BaseModel):
+    start: int
+    end: int
+    backgroundColor: str
+
+class Token(BaseModel):
+    idx: int
+    text: str
+    flags: List[str]
+    style: Dict[str, str]
+    suffix_highlight: Optional[SuffixHighlight] = None
+    pos: str
+    tag: str
+    dep: str
+    confidence: float
+    break_after: bool = False
+    verb_group: Optional[int] = None
+
+class AnalyzeResponse(BaseModel):
+    text: str
+    tokens: List[Token]
+    break_indices: List[int]
+    summary: Dict[str, List[int]]
+    html: str
+
+def _camel_to_css(s: str) -> str:
+    return re.sub(r'([A-Z])', r'-\\1', s).lower()
+
+def collect_verb_group(head_tok) -> Set[int]:
+    group = {head_tok.i}
+    for child in head_tok.children:
+        if child.dep_ in ("aux", "auxpass", "neg"):
+            group.add(child.i)
+        if child.lemma_.lower() in MODAL_LEMMAS and child.pos_ in ("AUX", "VERB"):
+            group.add(child.i)
+    return group
+
+def analyze_sentence(text: str, insert_breaks: bool = True) -> AnalyzeResponse:
+    doc = nlp(text)
+    flags: Dict[int, Set[str]] = {i: set() for i in range(len(doc))}
+    confidence: Dict[int, float] = {i: 0.0 for i in range(len(doc))}
+    break_after: Set[int] = set()
+    verb_group_map: Dict[int, int] = {}
+
+    main_heads, sub_heads = set(), set()
+    for tok in doc:
+        if tok.dep_ == "ROOT" and tok.pos_ in ("VERB", "AUX"):
+            main_heads.add(tok.i)
+        if tok.dep_ in ("ccomp", "xcomp", "advcl", "relcl", "acl", "pcomp") and tok.pos_ in ("VERB", "AUX"):
+            sub_heads.add(tok.i)
+        if tok.dep_ == "conj" and tok.pos_ in ("VERB", "AUX"):
+            if tok.head.i in main_heads or tok.head.dep_ == "ROOT":
+                main_heads.add(tok.i)
+            else:
+                sub_heads.add(tok.i)
+
+    gid = 0
+    for h in sorted(main_heads):
+        gid += 1
+        for i in collect_verb_group(doc[h]):
+            flags[i].add(FLAG_MAIN_VERB)
+            confidence[i] = max(confidence[i], 0.95)
+            verb_group_map[i] = gid
+
+    for h in sorted(sub_heads):
+        gid += 1
+        for i in collect_verb_group(doc[h]):
+            if FLAG_MAIN_VERB not in flags[i]:
+                flags[i].add(FLAG_SUB_VERB)
+                confidence[i] = max(confidence[i], 0.90)
+                verb_group_map[i] = gid
+
+    for tok in doc:
+        if tok.tag_ == "VBZ":
+            flags[tok.i].add(FLAG_3SG_PRESENT)
+            confidence[tok.i] = max(confidence[tok.i], 0.93)
+
+        if tok.tag_ in ("NNS", "NNPS"):
+            flags[tok.i].add(FLAG_PLURAL_NOUN)
+            confidence[tok.i] = max(confidence[tok.i], 0.95)
+
+    for tok in doc:
+        if tok.dep_ == "prep":
+            for d in tok.subtree:
+                flags[d.i].add(FLAG_PREP_PHRASE)
+                confidence[d.i] = max(confidence[d.i], 0.88)
+
+    for tok in doc:
+        if tok.tag_ == "TO" and tok.head.tag_ == "VB":
+            flags[tok.i].add(FLAG_TO_INF)
+            flags[tok.head.i].add(FLAG_TO_INF)
+            confidence[tok.i] = max(confidence[tok.i], 0.92)
+            confidence[tok.head.i] = max(confidence[tok.head.i], 0.92)
+
+    for tok in doc:
+        if tok.i in verb_group_map:
+            continue
+        if tok.tag_ in ("VBG", "VBN") and tok.dep_ in ("acl", "amod", "advcl", "xcomp", "ccomp", "prep"):
+            flags[tok.i].add(FLAG_PARTICIPLE)
+            confidence[tok.i] = max(confidence[tok.i], 0.85)
+
+    lt = text.lower()
+    for idiom in IDIOMS:
+        if idiom in lt:
+            parts = idiom.split()
+            for i in range(len(doc) - len(parts) + 1):
+                if " ".join(t.text.lower() for t in doc[i:i+len(parts)]) == idiom:
+                    for j in range(i, i + len(parts)):
+                        flags[j].add(FLAG_IDIOM)
+                        confidence[j] = max(confidence[j], 0.97)
+
+    if insert_breaks:
+        for tok in doc:
+            if tok.dep_ == "mark" and tok.i > 0:
+                break_after.add(tok.i - 1)
+            if tok.tag_ in ("WDT", "WP", "WRB") and tok.dep_ in ("nsubj", "dobj", "pobj", "advmod") and tok.i > 0:
+                break_after.add(tok.i - 1)
+            if tok.text == "," and tok.i > 0:
+                break_after.add(tok.i)
+            if tok.dep_ == "cc" and tok.head.pos_ in ("VERB", "AUX") and tok.i > 0:
+                break_after.add(tok.i - 1)
+
+    tokens_out = []
+    for tok in doc:
+        tf = flags[tok.i]
+        merged = {}
+        for f in [FLAG_PARTICIPLE, FLAG_TO_INF, FLAG_SUB_VERB, FLAG_MAIN_VERB]:
+            if f in tf:
+                merged.update(STYLE_TABLE[f])
+
+        if FLAG_PREP_PHRASE in tf:
+            merged["textDecoration"] = "underline"
+        if FLAG_IDIOM in tf:
+            merged["backgroundColor"] = IDIOM_BG
+
+        sh = None
+        if FLAG_3SG_PRESENT in tf or FLAG_PLURAL_NOUN in tf:
+            rng = find_suffix_range(tok.text)
+            if rng:
+                sh = SuffixHighlight(start=rng[0], end=rng[1], backgroundColor=SUFFIX_BG)
+
+        tokens_out.append(Token(
+            idx=tok.i,
+            text=tok.text,
+            flags=sorted(tf),
+            style=merged,
+            suffix_highlight=sh,
+            pos=tok.pos_,
+            tag=tok.tag_,
+            dep=tok.dep_,
+            confidence=round(confidence[tok.i], 2),
+            break_after=(tok.i in break_after),
+            verb_group=verb_group_map.get(tok.i)
+        ))
+
+    summary = {}
+    for i, fs in flags.items():
+        for f in fs:
+            summary.setdefault(f, []).append(i)
+
+    html_parts = []
+    for t in tokens_out:
+        style_str = ";".join(f"{_camel_to_css(k)}:{v}" for k, v in t.style.items())
+        if t.suffix_highlight:
+            s, e = t.suffix_highlight.start, t.suffix_highlight.end
+            inner = f'{t.text[:s]}<span style="background-color:{t.suffix_highlight.backgroundColor};border-radius:3px;padding:0 2px">{t.text[s:e]}</span>{t.text[e:]}'
+        else:
+            inner = t.text
+
+        gattr = f' data-verb-group="{t.verb_group}"' if t.verb_group else ""
+        html_parts.append(
+            f'<span data-idx="{t.idx}" data-flags="{",".join(t.flags)}"{gattr} style="{style_str}">{inner}</span>'
+        )
+        if t.break_after:
+            html_parts.append('<span class="chunk-break" style="color:#888;margin:0 4px">/</span>')
+
+    return AnalyzeResponse(
+        text=text,
+        tokens=tokens_out,
+        break_indices=sorted(break_after),
+        summary=summary,
+        html=" ".join(html_parts)
+    )
+
+app = FastAPI(title="English Sentence Auto-Tagger v3", version="3.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+@app.get("/")
+def root():
+    return {"message": "english-parser is running", "health": "/health"}
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": "en_core_web_sm", "version": "3.0.0"}
+
+@app.post("/api/auto-tag", response_model=AnalyzeResponse)
+def auto_tag(req: AnalyzeRequest):
+    return analyze_sentence(req.text, req.insert_breaks)
+
+class BatchRequest(BaseModel):
+    sentences: List[str]
+    insert_breaks: bool = True
+
+@app.post("/api/auto-tag/batch", response_model=List[AnalyzeResponse])
+def auto_tag_batch(req: BatchRequest):
+    return [analyze_sentence(s, req.insert_breaks) for s in req.sentences]
